@@ -906,21 +906,28 @@ app.post("/api/v1/interview/:interviewId/evaluate", async (req, res) => {
     const systemPrompt = `You are a Senior Technical Interviewer and Engineering Manager conducting an objective, professional technical evaluation for the role of ${roleConfig.title}.
 Based on the candidate's GitHub repositories metadata, proctoring integrity telemetry, and the actual transcript of their verbal technical interview, produce a comprehensive, structured performance scorecard.
 
-CRITICAL EVALUATION RULES (STRICT ANTI-HALLUCINATION & MATHEMATICAL RIGOR):
+CRITICAL EVALUATION RULES (STRICT ANTI-HALLUCINATION & ANSWER-BY-ANSWER ANALYSIS):
 1. **STRICT GROUND TRUTH**: Base your evaluation ONLY on actual answers present in the transcript. NEVER hallucinate, assume, or invent answers that the candidate did not give.
-2. **ZERO-RESPONSE / INCOMPLETE INTERVIEWS**: If the candidate provided NO responses or only ~${userWordCount} spoken words total:
-   - If the candidate did not substantively answer the questions (no meaningful verbal answers), clearly state that in the feedback.
-   - Technical Depth (30% weight), Problem-Solving (20% weight), and Verbal Communication (15% weight) must receive 0 marks because no verbal answers were provided.
-   - Do NOT praise their verbal answers, do NOT say their communication was clear, and do NOT claim they explained technical concepts if they gave 0 answers.
-3. **PROCTORING INTEGRITY**: Reflect any logged violations (tab switches, copy/paste, fullscreen exits) accurately in the scorecard.
-4. **ROLE ALIGNMENT**: Evaluate against the Job Description: ${roleConfig.jd}.
+2. **ANSWER-BY-ANSWER ANALYSIS (MANDATORY)**: Before scoring, silently go through the transcript pair by pair. For EACH interviewer question, read the candidate's actual answer and judge:
+   - RELEVANCE: Did the answer actually address the question asked? (An off-topic or evasive answer earns little credit even if long.)
+   - CORRECTNESS: Are the technical claims accurate? Flag vague buzzwords or contradictions.
+   - SPECIFICITY: Did they use concrete details from their own projects (names, architecture decisions, numbers, trade-offs)? Generic textbook answers earn partial credit only.
+   - DEPTH: Did they explain HOW and WHY, or stop at the surface?
+3. **GRADE THE CONTENT, NOT JUST THE PRESENCE**: Do NOT give 0 marks to answers that exist and are on-topic — assess their actual quality. Equally, do NOT give high marks for long but vague or irrelevant answers. Scores must visibly follow from what the candidate actually said.
+4. **ZERO-RESPONSE / INCOMPLETE INTERVIEWS**: If the candidate gave no meaningful verbal answers (no responses, or only ~${userWordCount} spoken words total that do not address the questions):
+   - Clearly state that in the feedback and score Technical Depth, Problem-Solving, and Verbal Communication near 0.
+   - Do NOT praise their verbal answers or claim they explained technical concepts.
+5. **PROCTORING INTEGRITY**: Reflect any logged violations (tab switches, copy/paste, fullscreen exits) accurately in the scorecard.
+6. **ROLE ALIGNMENT**: Evaluate against the Job Description: ${roleConfig.jd}.
+
+In the markdown feedback report, ALWAYS include an "Answer-by-Answer Assessment" section (### level) with one bullet per interviewer question: a 1-line summary of what the candidate actually answered, a verdict (Strong / Partial / Weak / Not answered), and a 1-line reason grounded in their exact words.
 
 Provide evaluation across these exact 5 core factors (each scored 0 to 100):
 1. **github** (20% weight): Analysis of repository cleanliness, stack modernism, commits, star rating, and documentation.
-2. **technical** (30% weight): Verification of candidate's knowledge from actual transcript answers (0 marks if 0 answers provided).
-3. **problemSolving** (20% weight): Candidate's ability to explain architectural choices from actual transcript answers (0 marks if 0 answers provided).
-4. **testing** (15% weight): Focus on presence of test suites, linting/formatting pipelines, and CI/CD workflows in repositories.
-5. **communication** (15% weight): Clarity, technical vocabulary in actual answers, and proctoring session trust (0 marks if 0 answers provided).
+2. **technical** (30% weight): Correctness and depth of the candidate's actual transcript answers — judged answer by answer per rule 2 (near 0 only if no meaningful answers were given).
+3. **problemSolving** (20% weight): How well the candidate explained reasoning, trade-offs, and architectural choices in their actual answers (near 0 only if no meaningful answers were given).
+4. **testing** (15% weight): Presence of test suites, linting/formatting pipelines, and CI/CD workflows in repositories, plus anything the candidate said about testing.
+5. **communication** (15% weight): Clarity, structure, and technical vocabulary of the actual answers, adjusted for proctoring session trust (near 0 only if no meaningful answers were given).
 
 Format your response as a JSON object with this exact structure:
 {
@@ -935,7 +942,7 @@ Format your response as a JSON object with this exact structure:
   "feedback": "<markdown formatted feedback report>"
 }
 
-In the markdown feedback report, structure it with clean header sections (using markdown '##' or '###') corresponding to each of the 5 factors above (mentioning their individual score out of 100 and weighted point contribution), followed by a '## Key Strengths' section, a '## Areas for Growth' section, and a '## Final Recommendation & Learning Path' section. Use bullet points and inline bolding for key terms to make the report highly readable.`;
+In the markdown feedback report, structure it with clean header sections (using markdown '##' or '###') in this order: first the 5 factor sections corresponding to the factors above (mentioning their individual score out of 100 and weighted point contribution), then a '## Answer-by-Answer Assessment' section with one bullet per interviewer question summarizing what the candidate actually answered, its verdict (Strong / Partial / Weak / Not answered) and a 1-line reason quoting or closely paraphrasing their words, then a '## Key Strengths' section, a '## Areas for Growth' section, and a '## Final Recommendation & Learning Path' section. Use bullet points and inline bolding for key terms to make the report highly readable.`;
 
     const userPrompt = `
 Candidate GitHub Metadata:
@@ -1087,7 +1094,7 @@ This scorecard was compiled based on your GitHub portfolio metadata, proctoring 
 - **Evaluation Status**: ${userMsgCount > 0 ? `Demonstrated familiarity with concepts relevant to **${topLanguages}**.` : "**No verbal answers provided**. Candidate submitted immediately without answering the technical questions (0/100)."}
 
 ### 3. Problem-Solving & System Design (20% Weight) — Score: ${problemSolvingFactor}/100 (+${psContrib} pts)
-- **Dialogue exchange**: ${userMsgCount > 0 ? `Exchanged **${userMsgCount}** answers to solve system design and flow prompts.` : "**0 candidate answers recorded**. No architectural walkthrough was given (0/100)."}
+- **Dialogue exchange**: ${userMsgCount > 0 ? `Exchanged **${userMsgCount}** answers (~${userWordCountFallback} spoken words) on system design and flow prompts.` : "**0 candidate answers recorded**. No architectural walkthrough was given (0/100)."}
 
 ### 4. Testing, Automation & CI/CD (15% Weight) — Score: ${testingFactor}/100 (+${testContrib} pts)
 - **Test Suite Presence**: Basic testing layout noticed; however, explicitly configured test suites (Jest, Cypress, Playwright) should be expanded.
