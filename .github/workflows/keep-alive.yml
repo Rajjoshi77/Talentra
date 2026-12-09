@@ -1,0 +1,119 @@
+name: Keep Alive / Health Monitoring
+
+# Sends a lightweight ping to the deployed backend on a schedule so that:
+#  - the Render Free web service receives regular HTTP traffic, and
+#  - the Supabase Free database receives a small number of genuine read-only
+#    queries each day (which can help prevent inactivity pausing).
+#
+# Required repository secrets (Settings -> Secrets and variables -> Actions):
+#   RENDER_HEALTH_URL   - e.g. https://your-app.onrender.com/health
+#   DATABASE_HEALTH_URL - e.g. https://your-app.onrender.com/health/db
+#   HEALTH_CHECK_TOKEN  - the same value as the backend HEALTH_CHECK_TOKEN env var
+#
+# If a secret is missing the corresponding check is skipped (not failed) so the
+# workflow can be merged before the secrets are configured.
+
+on:
+  schedule:
+    # Every 10 minutes. NOTE: GitHub scheduled workflows on the default branch
+    # only; cron can be delayed by a few minutes during peak load.
+    - cron: "*/10 * * * *"
+  workflow_dispatch: # allow manual runs for testing
+
+concurrency:
+  group: keep-alive
+  cancel-in-progress: false
+
+permissions:
+  contents: none
+
+jobs:
+  ping-backend:
+    name: Ping backend /health
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check configuration
+        id: config
+        env:
+          RENDER_HEALTH_URL: ${{ secrets.RENDER_HEALTH_URL }}
+        run: |
+          if [ -z "$RENDER_HEALTH_URL" ]; then
+            echo "::notice::RENDER_HEALTH_URL secret is not set. Skipping backend ping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Ping /health
+        if: steps.config.outputs.skip == 'false'
+        env:
+          RENDER_HEALTH_URL: ${{ secrets.RENDER_HEALTH_URL }}
+        run: |
+          set -euo pipefail
+          echo "Pinging backend health endpoint..."
+          http_code=$(curl --silent --show-error --output /tmp/health_body.json \
+            --write-out '%{http_code}' \
+            --max-time 30 \
+            --retry 2 --retry-delay 5 \
+            "$RENDER_HEALTH_URL") || {
+            echo "::error::Request to $RENDER_HEALTH_URL failed (network error or timeout after 30s)."
+            exit 1
+          }
+          echo "HTTP status: $http_code"
+          echo "Response body: $(cat /tmp/health_body.json)"
+          if [ "$http_code" != "200" ]; then
+            echo "::error::Backend health check returned HTTP $http_code (expected 200)."
+            exit 1
+          fi
+          echo "Backend is healthy."
+
+  check-database:
+    name: Check database /health/db
+    runs-on: ubuntu-latest
+    # Twice a day is enough: each run performs one read-only SELECT 1 against
+    # the database. Do not increase this frequency unnecessarily.
+    steps:
+      - name: Check configuration
+        id: config
+        env:
+          DATABASE_HEALTH_URL: ${{ secrets.DATABASE_HEALTH_URL }}
+          HEALTH_CHECK_TOKEN: ${{ secrets.HEALTH_CHECK_TOKEN }}
+        run: |
+          if [ -z "$DATABASE_HEALTH_URL" ]; then
+            echo "::notice::DATABASE_HEALTH_URL secret is not set. Skipping database check."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          elif [ -z "$HEALTH_CHECK_TOKEN" ]; then
+            echo "::warning::HEALTH_CHECK_TOKEN secret is not set. The /health/db endpoint will reject unauthenticated requests unless the backend was deployed without a token configured."
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check database connectivity
+        if: steps.config.outputs.skip == 'false'
+        env:
+          DATABASE_HEALTH_URL: ${{ secrets.DATABASE_HEALTH_URL }}
+          HEALTH_CHECK_TOKEN: ${{ secrets.HEALTH_CHECK_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "Checking database connectivity via /health/db..."
+          http_code=$(curl --silent --show-error --output /tmp/db_body.json \
+            --write-out '%{http_code}' \
+            --max-time 60 \
+            --retry 2 --retry-delay 5 \
+            --header "Authorization: Bearer $HEALTH_CHECK_TOKEN" \
+            "$DATABASE_HEALTH_URL") || {
+            echo "::error::Request to $DATABASE_HEALTH_URL failed (network error or timeout after 60s)."
+            exit 1
+          }
+          echo "HTTP status: $http_code"
+          echo "Response body: $(cat /tmp/db_body.json)"
+          if [ "$http_code" = "401" ]; then
+            echo "::error::Unauthorized (401). Verify the HEALTH_CHECK_TOKEN secret matches the backend's HEALTH_CHECK_TOKEN environment variable in Render."
+            exit 1
+          fi
+          if [ "$http_code" != "200" ]; then
+            echo "::error::Database health check returned HTTP $http_code (expected 200)."
+            exit 1
+          fi
+          echo "Database is reachable."

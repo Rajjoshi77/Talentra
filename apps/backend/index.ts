@@ -1,6 +1,7 @@
 import "dotenv/config";
 import cors from "cors";
 import express from "express";
+import { timingSafeEqual } from "crypto";
 import { PreInterviewBody } from "./types";
 import { scrapeGithub } from "./scrapers/github";
 import { prisma } from "./db";
@@ -565,6 +566,64 @@ async function callLLM(
 
   return "";
 }
+
+// Lightweight liveness probe for Render health checks and external keep-alive
+// pings. Deliberately performs NO database or LLM work and exposes nothing
+// beyond a status flag and the server time.
+app.get("/health", (_req, res) => {
+  return res.status(200).json({
+    status: "ok",
+    timestamp: new Date().toISOString(),
+  });
+});
+
+// Read-only database connectivity check for scheduled monitoring. Protected by
+// an optional shared token (HEALTH_CHECK_TOKEN) so external monitors can call
+// it without exposing anything sensitive. Uses the existing Prisma client / pg
+// pool — no extra connections, no writes.
+app.get("/health/db", async (req, res) => {
+  const expectedToken = process.env.HEALTH_CHECK_TOKEN;
+
+  if (expectedToken) {
+    const authHeader = req.headers.authorization || "";
+    const bearer = authHeader.startsWith("Bearer ")
+      ? authHeader.slice(7)
+      : "";
+    const provided = bearer || (req.header("x-health-token") ?? "");
+
+    const a = Buffer.from(provided);
+    const b = Buffer.from(expectedToken);
+    const tokenOk =
+      a.length === b.length && a.length > 0 && timingSafeEqual(a, b);
+
+    if (!tokenOk) {
+      return res.status(401).json({
+        status: "unauthorized",
+        timestamp: new Date().toISOString(),
+      });
+    }
+  }
+
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+
+    return res.status(200).json({
+      status: "ok",
+      database: "connected",
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err) {
+    // Log only a generic message; never dump the error (it can contain the
+    // connection string) or a stack trace in the HTTP response.
+    console.error("[health/db] Database connectivity check failed.");
+
+    return res.status(503).json({
+      status: "error",
+      database: "unavailable",
+      timestamp: new Date().toISOString(),
+    });
+  }
+});
 
 // Health check endpoint to diagnose API keys on Render / local
 app.get("/api/v1/health-llm", async (_req, res) => {

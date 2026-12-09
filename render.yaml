@@ -1,0 +1,20 @@
+# Render Blueprint (optional infrastructure-as-code).
+#
+# IMPORTANT: This file only takes effect if you enable "Blueprints" for this
+# repository in the Render dashboard. If you created your Web Service manually
+# from the dashboard, Render ignores this file — in that case simply set
+# "Health Check Path" to /health in your service settings instead.
+#
+# This intentionally mirrors the existing runtime configuration and adds only
+# the health check path. Render health checks monitor deployment status and
+# can restart the service on failure — they do NOT guarantee a Free-tier
+# service stays awake (see KEEP_ALIVE_SETUP.md).
+
+services:
+  - type: web
+    name: talentra-backend
+    runtime: bun
+    rootDir: apps/backend
+    buildCommand: bun install && prisma generate
+    startCommand: prisma migrate deploy && bun run index.ts
+    healthCheckPath: /health
