@@ -612,10 +612,15 @@ app.get("/health/db", async (req, res) => {
       database: "connected",
       timestamp: new Date().toISOString(),
     });
-  } catch (err) {
-    // Log only a generic message; never dump the error (it can contain the
-    // connection string) or a stack trace in the HTTP response.
-    console.error("[health/db] Database connectivity check failed.");
+  } catch (err: any) {
+    // Log only sanitized details server-side: the error code and message with
+    // anything resembling a password/credential redacted. Never dump the full
+    // error, connection string, or a stack trace (in logs or in the response).
+    const rawMessage = typeof err?.message === "string" ? err.message : "";
+    const safeMessage = rawMessage.replace(/:[^:@/\s]+@/g, ":***@");
+    console.error(
+      `[health/db] Database connectivity check failed. code=${err?.code ?? "unknown"} message=${safeMessage}`,
+    );
 
     return res.status(503).json({
       status: "error",
