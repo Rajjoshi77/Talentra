@@ -257,9 +257,9 @@ CRITICAL INTERVIEWING RULES (STRICT):
       // fragment and polluted the saved transcript with duplicates).
       turn_detection: {
         type: "server_vad",
-        threshold: 0.75,
-        prefix_padding_ms: 400,
-        silence_duration_ms: 900,
+        threshold: 0.8,
+        prefix_padding_ms: 500,
+        silence_duration_ms: 1200,
       },
     });
 

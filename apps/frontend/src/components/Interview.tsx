@@ -263,16 +263,35 @@ export default function Interview() {
                 if (prevText && text.toLowerCase() === prevText.toLowerCase()) {
                   return;
                 }
-                // Cumulative partial transcript of the same utterance: the new
-                // text starts with everything we already had, plus more words.
-                const isPartialExtension =
+                // The transcriber re-hypothesizes the SAME utterance repeatedly:
+                // cumulative prefixes ("Um so" -> "Um so yeah") and oscillating
+                // corrections ("Um so yeah the" -> "Um so yeah"). All of these
+                // belong to one utterance, not a new message.
+                const newLower = text.toLowerCase();
+                const prevLower = prevText.toLowerCase();
+                const firstWords = (s: string) => s.split(/\s+/).slice(0, 2).join(" ");
+                const sameUtterance =
                   prevText.length > 0 &&
-                  text.length > prevText.length &&
-                  text.toLowerCase().startsWith(prevText.toLowerCase());
+                  (newLower.startsWith(prevLower) ||
+                    prevLower.startsWith(newLower) ||
+                    (firstWords(newLower) === firstWords(prevLower) && firstWords(newLower).length > 0));
 
-                appendTranscript("User", text, isPartialExtension);
-                saveMessageToDatabase("User", text, isPartialExtension);
-                lastUserUtteranceRef.current = text;
+                if (!sameUtterance) {
+                  appendTranscript("User", text, false);
+                  saveMessageToDatabase("User", text, false);
+                  lastUserUtteranceRef.current = text;
+                  return;
+                }
+
+                // Same utterance: keep the richer (longer) transcription.
+                const canonical = text.length >= prevText.length ? text : prevText;
+                if (canonical === prevText) {
+                  // No new information — do not touch display or DB.
+                  return;
+                }
+                appendTranscript("User", canonical, true);
+                saveMessageToDatabase("User", canonical, true);
+                lastUserUtteranceRef.current = canonical;
               }
             }
           } catch (err) {
