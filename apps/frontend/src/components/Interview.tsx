@@ -58,6 +58,10 @@ export default function Interview() {
   const [transcripts, setTranscripts] = useState<MessageLog[]>([]);
   const [activeAiDelta, setActiveAiDelta] = useState("");
 
+  // Tracks the user's most recent utterance so cumulative partial transcripts
+  // from the realtime transcriber can be detected and merged (not duplicated).
+  const lastUserUtteranceRef = useRef("");
+
   const [isMockMode, setIsMockMode] = useState(false);
   const [mockInput, setMockInput] = useState("");
   const [aiIsSpeaking, setAiIsSpeaking] = useState(false);
@@ -242,6 +246,9 @@ export default function Interview() {
                 setActiveAiDelta("");
                 appendTranscript("Assistant", text);
                 saveMessageToDatabase("Assistant", text);
+                // The interviewer replied, so whatever the user says next is a
+                // NEW utterance — stop extending the previous one.
+                lastUserUtteranceRef.current = "";
               }
             }
 
@@ -249,10 +256,23 @@ export default function Interview() {
               data.type ===
               "conversation.item.input_audio_transcription.completed"
             ) {
-              const text = data.transcript;
-              if (text && text.trim()) {
-                appendTranscript("User", text);
-                saveMessageToDatabase("User", text);
+              const text = (data.transcript || "").trim();
+              if (text) {
+                const prevText = lastUserUtteranceRef.current.trim();
+                // Identical partial re-sent by the transcriber: ignore it.
+                if (prevText && text.toLowerCase() === prevText.toLowerCase()) {
+                  return;
+                }
+                // Cumulative partial transcript of the same utterance: the new
+                // text starts with everything we already had, plus more words.
+                const isPartialExtension =
+                  prevText.length > 0 &&
+                  text.length > prevText.length &&
+                  text.toLowerCase().startsWith(prevText.toLowerCase());
+
+                appendTranscript("User", text, isPartialExtension);
+                saveMessageToDatabase("User", text, isPartialExtension);
+                lastUserUtteranceRef.current = text;
               }
             }
           } catch (err) {
@@ -731,24 +751,38 @@ export default function Interview() {
     }
   }, [cameraOn, status, isMockMode, hasCamera]);
 
-  const appendTranscript = (type: "User" | "Assistant", message: string) => {
-    setTranscripts((prev) => [
-      ...prev,
-      { id: Math.random().toString(), type, message },
-    ]);
+  const appendTranscript = (type: "User" | "Assistant", message: string, replaceLast: boolean = false) => {
+    setTranscripts((prev) => {
+      const arr = [...prev];
+      const last = arr[arr.length - 1];
+
+      // The realtime transcriber emits cumulative partial transcripts of the
+      // same utterance ("So during that" -> "So during that I" -> ...).
+      // Replace/merge instead of appending so each spoken utterance stays ONE
+      // chat bubble instead of one bubble per word fragment.
+      if (replaceLast && last && last.type === type) {
+        arr[arr.length - 1] = { ...last, message };
+        return arr;
+      }
+
+      if (last && last.type === type) {
+        arr[arr.length - 1] = { ...last, message: `${last.message} ${message}`.trim() };
+        return arr;
+      }
+
+      return [...arr, { id: Math.random().toString(), type, message }];
+    });
   };
 
   const saveMessageToDatabase = async (
     type: "User" | "Assistant",
     message: string,
+    replaceLast: boolean = false,
   ) => {
     try {
       await axios.post(
         `${BACKEND_URL}/api/v1/interview/${interviewId}/message`,
-        {
-          type,
-          message,
-        },
+        { type, message, replaceLast },
       );
     } catch (error) {
       console.error("Failed to persist message in DB:", error);

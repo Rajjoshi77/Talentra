@@ -185,7 +185,7 @@ app.post("/api/v1/session", async (req, res) => {
     const { interviewId } = req.query as { interviewId?: string };
 
     // Build a context-aware system prompt if we have an interviewId
-    let instructions = "You are a Senior Technical Interviewer conducting a professional mock interview. Ask exactly ONE clear, concise question at a time (1-2 sentences). Listen carefully to the candidate's answers and follow up naturally. Never ask multi-part questions or list numbered points.";
+    let instructions = "You are a Senior Technical Interviewer conducting a professional mock interview. Ask exactly ONE clear, concise question per turn (1-2 sentences). Listen to the candidate's answer, briefly acknowledge it, then either ask one targeted follow-up or move to the next topic. Never ask multi-part questions or numbered lists. Never invent facts about the candidate.";
 
     if (interviewId) {
       try {
@@ -228,10 +228,11 @@ Resume Metadata:
 ${resumeInfo}
 
 CRITICAL INTERVIEWING RULES (STRICT):
-1. ASK EXACTLY ONE QUESTION AT A TIME: Never ask compound questions, numbered lists (1, 2, 3), or multi-part questions in a single turn.
-2. KEEP IT CONCISE: Keep your speaking turn short, conversational, and direct (1 to 3 sentences maximum). Avoid long preambles, excessive flattering praise, or monologues.
-3. CONVERSATIONAL FLOW: Start with one specific question about their projects, tech stack, or system design choices. Wait for the candidate to answer before asking the next question.
-4. NO ESSAY PROMPTS: Do not dump multiple topics together. A real interviewer asks one clear question, listens to the answer, and asks follow-ups.${priorConversation}`;
+1. ONE QUESTION PER TURN: Never ask compound questions, numbered lists (1, 2, 3), or multi-part questions in a single turn. 1 to 3 sentences maximum per turn. No long preambles, no flattery, no monologues.
+2. GROUND TRUTH ONLY: Base every question ONLY on (a) the role focus areas below, (b) the candidate's GitHub and resume metadata below, (c) the candidate's own previous answers. NEVER invent or assume projects, technologies, metrics, companies, or achievements that do not appear there. If the profile is thin, ask the candidate to describe their strongest project.
+3. DEPTH OVER BREADTH: Probe HOW and WHY — architecture choices, trade-offs, debugging stories, testing, and what they would improve. Do not just ask "tell me about X" and immediately move on.
+4. NO REPETITION, NO LECTURING: Never repeat a question the candidate already answered, never answer your own question, never give feedback, hints, or evaluations mid-interview. A brief acknowledgment ("Got it.") is fine. If the candidate's answer was unclear or cut short, ask them to clarify it once instead of switching topics.
+5. INTERVIEW ARC: Start with one project from their profile and go deep (2-3 follow-ups), then role-relevant fundamentals, then one testing/quality question, then wrap up. After roughly 8 questions total, thank the candidate and ask them to click 'End & Review' to receive their scorecard.${priorConversation}`;
         }
       } catch (err) {
         console.warn("Could not fetch interview for session context:", err);
@@ -249,6 +250,16 @@ CRITICAL INTERVIEWING RULES (STRICT):
       },
       input_audio_transcription: {
         model: "whisper-1",
+      },
+      // Voice-activity detection tuning: a higher threshold and a longer
+      // silence window stop the transcriber from committing every few words as
+      // a separate item (which previously created one chat bubble per
+      // fragment and polluted the saved transcript with duplicates).
+      turn_detection: {
+        type: "server_vad",
+        threshold: 0.75,
+        prefix_padding_ms: 400,
+        silence_duration_ms: 900,
       },
     });
 
@@ -301,10 +312,35 @@ app.get("/api/v1/interview/:interviewId", async (req, res) => {
 app.post("/api/v1/interview/:interviewId/message", async (req, res) => {
   try {
     const { interviewId } = req.params;
-    const { type, message } = req.body;
+    const { type, message, replaceLast } = req.body;
 
     if (!type || !message) {
       return res.status(400).json({ error: "Missing type or message" });
+    }
+
+    // The realtime transcriber emits cumulative partial transcripts of the
+    // same utterance. When the client marks a message as replaceLast, update
+    // the speaker's most recent message instead of inserting a duplicate
+    // fragment row (which used to pollute the transcript and inflate scoring).
+    if (replaceLast === true) {
+      const lastSpeakerMsg = await prisma.message.findFirst({
+        where: { interviewId, type: type === "User" ? "User" : "Assistant" },
+        orderBy: { createdAt: "desc" },
+      });
+
+      if (lastSpeakerMsg) {
+        const updated = await prisma.message.update({
+          where: { id: lastSpeakerMsg.id },
+          data: { message },
+        });
+
+        await prisma.interview.updateMany({
+          where: { id: interviewId, status: "Pre" },
+          data: { status: "InProgress" },
+        });
+
+        return res.json({ success: true, message: updated, replaced: true });
+      }
     }
 
     const msg = await prisma.message.create({
@@ -751,6 +787,8 @@ CRITICAL INTERVIEWING RULES:
 2. **CONCISE & NATURAL**: Keep your response short and conversational (1 to 3 sentences maximum). Avoid long preambles, excessive flattery, or multi-paragraph essay prompts.
 3. **NATURAL BACK-AND-FORTH**: If the candidate already spoke, briefly acknowledge their point (1 short phrase) and ask one targeted follow-up question, or transition smoothly to the next topic.
 4. **NO REPETITION**: Never ask questions that were already covered in the conversation history.
+5. **GROUND TRUTH ONLY**: Base every question ONLY on the candidate's GitHub metadata, resume metadata, or their own previous answers above. NEVER invent or assume projects, technologies, metrics, companies, or achievements that do not appear there. If an answer was unclear or cut short, ask the candidate to clarify it once instead of switching topics.
+6. **INTERVIEW ARC**: After roughly 8 questions total, thank the candidate and ask them to click 'End & Review' to receive their scorecard.
 `;
 
     const userPrompt = `
@@ -853,6 +891,14 @@ app.post("/api/v1/interview/:interviewId/evaluate", async (req, res) => {
       : "";
 
     const userMessages = interview.conversation.filter((m: any) => m.type === "User");
+    // Word count is a much fairer effort signal than message count: the
+    // transcriber used to save many tiny fragments per utterance, which
+    // inflated message-based scoring.
+    const userWordCount = userMessages.reduce(
+      (total: number, m: any) =>
+        total + String(m.message || "").trim().split(/\s+/).filter(Boolean).length,
+      0,
+    );
     const transcriptText = interview.conversation.length > 0
       ? interview.conversation.map((m: any) => `${m.type === "User" ? "Candidate" : "Interviewer"}: ${m.message}`).join("\n")
       : "[NO CANDIDATE RESPONSES RECORDED. Candidate ended or submitted the interview immediately without answering any questions.]";
@@ -862,8 +908,8 @@ Based on the candidate's GitHub repositories metadata, proctoring integrity tele
 
 CRITICAL EVALUATION RULES (STRICT ANTI-HALLUCINATION & MATHEMATICAL RIGOR):
 1. **STRICT GROUND TRUTH**: Base your evaluation ONLY on actual answers present in the transcript. NEVER hallucinate, assume, or invent answers that the candidate did not give.
-2. **ZERO-RESPONSE / INCOMPLETE INTERVIEWS**: If the candidate provided NO responses or submitted immediately without answering (Candidate responses recorded: ${userMessages.length}):
-   - Clearly state in the feedback that the candidate did not answer the interview questions or participate in the Q&A session.
+2. **ZERO-RESPONSE / INCOMPLETE INTERVIEWS**: If the candidate provided NO responses or only ~${userWordCount} spoken words total:
+   - If the candidate did not substantively answer the questions (no meaningful verbal answers), clearly state that in the feedback.
    - Technical Depth (30% weight), Problem-Solving (20% weight), and Verbal Communication (15% weight) must receive 0 marks because no verbal answers were provided.
    - Do NOT praise their verbal answers, do NOT say their communication was clear, and do NOT claim they explained technical concepts if they gave 0 answers.
 3. **PROCTORING INTEGRITY**: Reflect any logged violations (tab switches, copy/paste, fullscreen exits) accurately in the scorecard.
@@ -898,7 +944,7 @@ ${JSON.stringify(interview.githubMetadata, null, 2)}
 Candidate Resume Metadata:
 ${interview.resumeMetadata ? (typeof interview.resumeMetadata === "string" ? interview.resumeMetadata : JSON.stringify(interview.resumeMetadata, null, 2)) : "None"}
 
-Interview Transcript (${userMessages.length} candidate answers recorded):
+Interview Transcript (${userMessages.length} candidate answers, ~${userWordCount} spoken words in total):
 ${transcriptText}
 ${proctoringInfo}
 `;
@@ -981,6 +1027,13 @@ ${proctoringInfo}
 
     const repoCount = repos.length || 0;
     const userMsgCount = interview.conversation.filter((m: any) => m.type === "User").length;
+    const userWordCountFallback = interview.conversation
+      .filter((m: any) => m.type === "User")
+      .reduce(
+        (total: number, m: any) =>
+          total + String(m.message || "").trim().split(/\s+/).filter(Boolean).length,
+        0,
+      );
 
     const roleKey = interview.role || "Software Engineer";
 
@@ -999,11 +1052,11 @@ ${proctoringInfo}
 
     // Compute explicit factor marks (0 to 100)
     const githubFactor = repoCount > 10 ? 85 : repoCount > 3 ? 75 : repoCount > 0 ? 60 : 30;
-    const technicalFactor = userMsgCount > 5 ? 85 : userMsgCount > 2 ? 70 : userMsgCount > 0 ? 50 : 0;
-    const problemSolvingFactor = userMsgCount > 5 ? 80 : userMsgCount > 2 ? 65 : userMsgCount > 0 ? 45 : 0;
+    const technicalFactor = userWordCountFallback > 120 ? 85 : userWordCountFallback > 50 ? 70 : userWordCountFallback > 15 ? 50 : userWordCountFallback > 0 ? 25 : 0;
+    const problemSolvingFactor = userWordCountFallback > 120 ? 80 : userWordCountFallback > 50 ? 65 : userWordCountFallback > 15 ? 45 : userWordCountFallback > 0 ? 20 : 0;
     const testingFactor = repoCount > 3 ? 60 : 40;
     const integrityTelemetry = (req.body?.proctoring?.integrityScore ?? 100);
-    const communicationFactor = userMsgCount > 0 ? Math.min(integrityTelemetry, 90) : 0;
+    const communicationFactor = userWordCountFallback > 80 ? Math.min(integrityTelemetry, 90) : userWordCountFallback > 20 ? 60 : userWordCountFallback > 0 ? 25 : 0;
 
     const weightedScore = Math.round(
       githubFactor * 0.20 +
