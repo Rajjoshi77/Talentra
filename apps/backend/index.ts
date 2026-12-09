@@ -186,6 +186,7 @@ ${resumeText}
 // REALTIME_MODEL env var to pin a specific model.
 const REALTIME_MODELS = [
   "gpt-realtime",
+  "gpt-realtime-mini",
   "gpt-4o-realtime-preview",
   "gpt-4o-mini-realtime-preview",
 ];
@@ -299,7 +300,7 @@ CRITICAL INTERVIEWING RULES (STRICT):
     const modelsToTry = requestedModel ? [requestedModel] : REALTIME_MODELS;
 
     let sdpAnswer: string | null = null;
-    let lastErrorText = "";
+    const modelErrors: Array<{ model: string; reason: string }> = [];
 
     for (const model of modelsToTry) {
       const fd = new FormData();
@@ -327,27 +328,27 @@ CRITICAL INTERVIEWING RULES (STRICT):
           break;
         }
 
-        lastErrorText = text;
+        modelErrors.push({ model, reason: text.slice(0, 300) });
         // Log the reason server-side so future failures are diagnosable.
         console.error(
           `[session] Realtime model "${model}" failed:`,
           text.slice(0, 300),
         );
       } catch (err) {
+        modelErrors.push({ model, reason: String((err as any)?.message || err) });
         console.error(`[session] Realtime model "${model}" request error:`, err);
       }
     }
 
     if (!sdpAnswer) {
-      // Surface a short, credential-free reason so the frontend can log it.
-      let reason = "unknown error";
-      try {
-        const parsed = JSON.parse(lastErrorText);
-        reason = parsed?.error?.message || reason;
-      } catch (e) { }
+      // Surface every model's failure reason (credential-free) so the root
+      // cause is visible instead of a silent mock-mode fallback.
+      const detail = modelErrors
+        .map((m) => `${m.model}: ${(m.reason || "unknown").replace(/\s+/g, " ").slice(0, 160)}`)
+        .join(" | ");
       return res.status(502).json({
         error: "Failed to create realtime session with any available model.",
-        detail: reason.slice(0, 200),
+        detail: detail.slice(0, 800),
       });
     }
 
