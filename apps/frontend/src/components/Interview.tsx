@@ -355,6 +355,10 @@ export default function Interview() {
           "Interview setup failure, running in mock fallback:",
           err,
         );
+        toast.error(
+          `Realtime voice unavailable: ${err?.message || "unknown error"}. Using the mock interview sandbox instead.`,
+          { duration: 9000 },
+        );
         startMockInterview();
       }
     };

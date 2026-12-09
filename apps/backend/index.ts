@@ -180,6 +180,53 @@ ${resumeText}
     }
   });
 
+// Realtime model candidates, tried in order. OpenAI deprecates dated preview
+// snapshots (the previously hardcoded "gpt-4o-realtime-preview-2024-12-17" no
+// longer exists, which silently forced every session into mock mode). Set the
+// REALTIME_MODEL env var to pin a specific model.
+const REALTIME_MODELS = [
+  "gpt-realtime",
+  "gpt-4o-realtime-preview",
+  "gpt-4o-mini-realtime-preview",
+];
+
+const isLegacyRealtimeModel = (model: string) => model.startsWith("gpt-4o-");
+
+function buildRealtimeSessionConfig(model: string, instructions: string) {
+  const base = {
+    type: "realtime",
+    model,
+    instructions,
+    // Voice-activity detection tuning: a higher threshold and a longer silence
+    // window stop the transcriber from committing every few words as a
+    // separate item (which fragmented the transcript).
+    turn_detection: {
+      type: "server_vad",
+      threshold: 0.8,
+      prefix_padding_ms: 500,
+      silence_duration_ms: 1200,
+    },
+  };
+
+  if (isLegacyRealtimeModel(model)) {
+    // December-2024 preview session shape.
+    return {
+      ...base,
+      audio: { output: { voice: "echo" } },
+      input_audio_transcription: { model: "whisper-1" },
+    };
+  }
+
+  // GA (gpt-realtime) session shape.
+  return {
+    ...base,
+    audio: {
+      input: { transcription: { model: "whisper-1" } },
+      output: { voice: "echo" },
+    },
+  };
+}
+
 app.post("/api/v1/session", async (req, res) => {
   try {
     const { interviewId } = req.query as { interviewId?: string };
@@ -240,48 +287,71 @@ CRITICAL INTERVIEWING RULES (STRICT):
       }
     }
 
-    const sessionConfig = JSON.stringify({
-      type: "realtime",
-      model: "gpt-4o-realtime-preview-2024-12-17",
-      instructions,
-      audio: {
-        output: {
-          voice: "echo",
-        },
-      },
-      input_audio_transcription: {
-        model: "whisper-1",
-      },
-      // Voice-activity detection tuning: a higher threshold and a longer
-      // silence window stop the transcriber from committing every few words as
-      // a separate item (which previously created one chat bubble per
-      // fragment and polluted the saved transcript with duplicates).
-      turn_detection: {
-        type: "server_vad",
-        threshold: 0.8,
-        prefix_padding_ms: 500,
-        silence_duration_ms: 1200,
-      },
-    });
-
-    const fd = new FormData();
-
-    fd.set("sdp", req.body);
-    fd.set("session", sessionConfig);
-
     const openaiKey = process.env.OPENAI_KEY || process.env.OPENAI_API_KEY;
-    const response = await fetch("https://api.openai.com/v1/realtime/calls", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${openaiKey}`,
-        "OpenAI-Safety-Identifier": "hashed-user-id",
-      },
-      body: fd,
-    });
+    if (!openaiKey) {
+      console.error("[session] OPENAI_KEY is not configured on the server.");
+      return res.status(500).json({
+        error: "Realtime voice is not configured on the server.",
+      });
+    }
 
-    const sdp = await response.text();
+    const requestedModel = process.env.REALTIME_MODEL?.trim();
+    const modelsToTry = requestedModel ? [requestedModel] : REALTIME_MODELS;
 
-    return res.send(sdp);
+    let sdpAnswer: string | null = null;
+    let lastErrorText = "";
+
+    for (const model of modelsToTry) {
+      const fd = new FormData();
+      fd.set("sdp", req.body);
+      fd.set("session", JSON.stringify(buildRealtimeSessionConfig(model, instructions)));
+
+      try {
+        const response = await fetch("https://api.openai.com/v1/realtime/calls", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${openaiKey}`,
+            "OpenAI-Safety-Identifier": "hashed-user-id",
+          },
+          body: fd,
+          signal: getTimeoutSignal(30000),
+        });
+
+        const text = await response.text();
+
+        if (response.ok && text.trim().startsWith("v=")) {
+          sdpAnswer = text;
+          if (model !== modelsToTry[0]) {
+            console.log(`[session] Realtime session created with fallback model: ${model}`);
+          }
+          break;
+        }
+
+        lastErrorText = text;
+        // Log the reason server-side so future failures are diagnosable.
+        console.error(
+          `[session] Realtime model "${model}" failed:`,
+          text.slice(0, 300),
+        );
+      } catch (err) {
+        console.error(`[session] Realtime model "${model}" request error:`, err);
+      }
+    }
+
+    if (!sdpAnswer) {
+      // Surface a short, credential-free reason so the frontend can log it.
+      let reason = "unknown error";
+      try {
+        const parsed = JSON.parse(lastErrorText);
+        reason = parsed?.error?.message || reason;
+      } catch (e) { }
+      return res.status(502).json({
+        error: "Failed to create realtime session with any available model.",
+        detail: reason.slice(0, 200),
+      });
+    }
+
+    return res.send(sdpAnswer);
   } catch (error) {
     console.error("Session Error:", error);
 
